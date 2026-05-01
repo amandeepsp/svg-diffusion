@@ -78,13 +78,13 @@ The cosine `alpha_cumprod` drops to ~0 at t=999, causing division-by-zero in DDI
 
 ## Samples
 
+### Real Dataset (target distribution)
+
+![Real Samples](assets/real_samples.png)
+
 ### Generated (Epoch 30)
 
 ![Generated Samples](assets/samples_epoch30.png)
-
-### Real Dataset (for comparison)
-
-![Real Samples](assets/real_samples.png)
 
 Generated samples show:
 - Valid M/L/C/Z command sequences
@@ -140,10 +140,6 @@ uv run python sample.py \
 # Score
 uv run python score.py --sample_dir outputs/samples_v2
 ```
-
-## Resume Bullet
-
-> **Unconditional Diffusion Transformer for SVG Synthesis** — Architected a 9.7M-parameter DiT with continuous coordinate diffusion (vs. discrete 520-way classification) for vector icon generation. Implemented novel mixed onehot+coordinate tokenizer, DDIM sampling with cosine beta schedule, and MPS bfloat16 training on 80k SVGs. Identified discrete-coordinate continuity gap as root cause of v1 failure, pivoted to continuous MSE formulation, and achieved valid closed-path SVG generation.
 
 ## License
 
