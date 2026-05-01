@@ -1,6 +1,6 @@
 # Unconditional Diffusion Transformer for SVG Icon Synthesis
 
-A continuous diffusion transformer trained to generate scalable vector graphics (SVG) icons from noise. Built for the Mac M4 Max (MPS backend) with no CUDA dependencies.
+A continuous diffusion transformer trained to generate scalable vector graphics (SVG) icons from noise.
 
 ## Architecture
 
@@ -35,46 +35,6 @@ This differs from prior discrete-token approaches (e.g., 520-way classification)
 - **Reverse process**: Noise prediction with DDIM deterministic sampling
 - **Loss**: MSE on all positions (including padding, so model learns to collapse padding to zero)
 - **Timesteps**: 1000 training, 50-step DDIM sampling
-
-## Training
-
-| Config | Value |
-|--------|-------|
-| Dataset | 80k SVG icons from `starvector/svg-icons-simple` |
-| Model | 9.7M parameters |
-| Batch | 128 × grad_accum 2 = effective 256 |
-| Precision | bfloat16 on MPS |
-| Epochs | 30 |
-| Time/epoch | ~4.5 min |
-| Total time | ~2.5 hours |
-| Device | Mac M4 Max 48GB |
-
-### Loss Trajectory
-
-| Epoch | Loss |
-|-------|------|
-| 1 | 0.094 |
-| 10 | 0.0046 |
-| 20 | 0.0040 |
-| 30 | 0.0039 |
-
-## Key Technical Decisions
-
-### v1 → v2 Pivot
-
-**v1 (discrete tokens)**: Masked diffusion on 520-way classification. Epoch 30 loss: 3.0. Samples: structurally valid but visually random.
-
-**Root cause**: Discrete coordinate tokens destroy geometric continuity. Adjacent bins (e.g., coordinate 127 vs 128) are unrelated in embedding space.
-
-**v2 (continuous)**: MSE on coordinates + softmax on commands. Epoch 20 loss: 0.0040. Samples: closed paths with recognizable icon structure.
-
-### DDPM → DDIM
-
-Stochastic DDPM re-adds noise at every step, destroying discrete command structure over 50-100 steps. DDIM's deterministic update preserves command identity — critical for valid SVG syntax.
-
-### Cosine Schedule + Epsilon Clamping
-
-The cosine `alpha_cumprod` drops to ~0 at t=999, causing division-by-zero in DDIM. We clamp to `1e-6` minimum, enabling stable deterministic sampling.
 
 ## Samples
 
