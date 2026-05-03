@@ -1,6 +1,16 @@
-# Unconditional Diffusion Transformer for SVG Icon Synthesis
+# SVG Flow — Flow-Matching Transformer for Icon Synthesis
 
-A continuous diffusion transformer trained to generate scalable vector graphics (SVG) icons from noise.
+A flow-matching transformer trained to generate scalable vector graphics (SVG) icons from noise, using **rectified flow** (optimal transport) and a custom continuous tokenizer.
+
+## What it does
+
+Given Gaussian noise, the model denoises into structured SVG path data:
+
+```
+Noise [B, 256, 6]  →  DiT  →  SVG path commands + coordinates
+```
+
+Each output is a valid SVG `<path>` with move, line, cubic-bezier, and close commands.
 
 ## Architecture
 
@@ -9,104 +19,126 @@ Input: Gaussian noise [B, 256, 6]
   ↓
 Linear projection: 6 → 256
   ↓
-DiT Backbone (~9.7M params):
+DiT Backbone (~9.7M params unconditional, ~9.8M with text):
   - 8 transformer layers, 8 heads, dim=256
-  - AdaLN-Zero conditioning on diffusion timestep
+  - AdaLN-Zero conditioning on diffusion timestep (+ optional text)
   - Learned absolute positional embeddings
-  - Self-attention via F.scaled_dot_product_attention
-  - Padding-aware: key padding mask zeros out attention to padded positions
+  - Self-attention with key-padding mask (ignores padding positions)
   ↓
 Linear projection: 256 → 6
   ↓
-Output: Predicted noise [B, 256, 6]
+Output: Predicted velocity [B, 256, 6]
 ```
 
-### Tokenizer Design
+### Tokenizer
 
-Each SVG path is converted to a **continuous structured representation**:
+SVG paths are converted to a **continuous structured representation**:
 - **4-dim onehot**: Command type (M=move, L=line, C=cubic bezier, Z=close)
-- **2-dim coordinates**: Re-centered to **[-1, 1]** on a 24×24 viewBox (matches the N(0,1) noise scale used during diffusion).
-- **Sequence length**: 256 positions (each C command consumes 3 positions).
+- **2-dim coordinates**: Normalized to **[-1, 1]** from the SVG viewBox (matches N(0,1) noise scale)
+- **Sequence length**: 256 positions
 
-Padding rows are all-zero vectors and are distinguished from real commands by the cmd-onehot channel (a real `M (12,12)` decodes to coord `0,0` after re-centering, but its onehot is non-zero).
+Padding rows are all-zero vectors and are distinguished from real commands by the cmd-onehot channel.
 
-This differs from prior discrete-token approaches (e.g., 520-way classification) by preserving geometric continuity — predicting coordinate 0.51 when truth is 0.50 incurs small MSE loss, whereas in discrete space that's a 520-way error.
+**Custom parser** handles compressed SVG syntax (`a2 2 0 01-1.788...`) that `svgpathtools` chokes on. Quadratic beziers → cubics; arcs → cubics. Yield improved from 34% → 69%.
 
-Quadratic beziers are converted to cubics; arcs are explicitly rejected (rather than silently distorted). Multi-subpath inputs emit an explicit `M` at each discontinuity.
+### Diffusion: Rectified Flow
 
-### Diffusion Formulation
+- **Forward**: `x_t = (1-t)·x_0 + t·ε` where `t ~ U[0,1]`, `ε ~ N(0,I)`
+- **Target**: `v = ε - x_0` (zeroed on padding positions)
+- **Loss**: MSE between predicted and target velocity
+- **Sampling**: 50-step Euler ODE integration
+- **Conditioning**: Optional MiniLM text embedding (384-dim) with 10% CFG dropout
 
-- **Forward process**: DDPM with cosine or linear beta schedule (Nichol & Dhariwal, 2021).
-- **Reverse process**: Noise prediction with DDIM deterministic sampling (η=0).
-- **Loss**: Masked MSE — padded positions are excluded from the loss so the model spends capacity on real tokens only.
-- **EMA weights** (decay 0.999) are maintained for sampling.
-- **Timesteps**: 1000 training, 50-step DDIM sampling.
+This replaces DDPM/DDIM, which suffered from cosine-schedule collapse (model learned "predict zero").
 
-### Training schedule
-
-- Linear warmup over the first 500 optimizer steps to `lr=1e-3`, then **constant LR**.
-- No early stopping. Diffusion training loss is dominated by random-`t` sampling noise and decouples from sample quality, so checkpoints are saved every 10 epochs and selected post-hoc using `score.py`.
-
-## Samples
-
-### Real Dataset (target distribution)
-
-![Real Samples](assets/real_samples.png)
-
-### Generated (Epoch 30)
-
-![Generated Samples](assets/samples_epoch30.png)
-
-The contrast with real icons illustrates the core limitation of **unconditional generation**: without class labels, the model averages all 80k modes into abstract shapes.
-
-## Limitations
-
-**Unconditional generation converges to the mean.** Without class labels or text captions, the model averages all 80k icon modes into abstract shapes. It learns "what an SVG path looks like" but not "this is a house, this is a star."
-
-The [`starvector/svg-icons-simple`](https://huggingface.co/datasets/starvector/svg-icons-simple) dataset has no class labels, so adding classifier-free guidance is non-trivial without a separate labelling step.
-
-**Future work**: extract keywords from filenames in a different dataset; text-to-SVG with CLIP embeddings; rectified flow / v-prediction; VAE latent diffusion for sharper mode separation.
-
-## Automated Scoring
-
-`score.py` reports two tiers of metrics:
-
-1. **Validity** — parse rate, has-curve, has-close, mean path length.
-2. **Distribution match + diversity** — KL/JS divergence between sample and reference command histograms; Wasserstein-1 between sample and reference path-length and segment-count distributions; mean per-sample JS distance to the batch-mean cmd-histogram (a mode-collapse detector).
+## Quick Start
 
 ```bash
-uv run python score.py --sample_dir outputs/samples_v2 --reference_max 2000
-```
-
-## Usage
-
-```bash
-# Install (incl. dev deps for tests)
+# Install
 uv sync --extra dev
 
-# Train
+# Train unconditional (80k icons, ~5 min/epoch on M4 Max)
 uv run python train.py \
-  --epochs 30 \
-  --batch_size 128 \
-  --grad_accum_steps 2 \
-  --schedule cosine \
-  --max_samples 80000 \
-  --warmup_steps 500 \
-  --mixed_precision \
-  --device auto
+  --epochs 50 --batch_size 128 --grad_accum_steps 2 \
+  --lr 1e-3 --max_samples 80000 \
+  --device mps --num_workers 0
 
-# Sample (uses EMA weights from the checkpoint by default)
+# Sample with position-occupancy prior (essential for clean shapes)
 uv run python sample.py \
-  --checkpoint outputs/checkpoints_v2/dit_v2_epoch30.pt \
-  --n 16 \
-  --sample_steps 50
+  --checkpoint outputs/checkpoints_uncond/dit_uncond_epoch70.pt \
+  --n 32 --use_position_prior --open_first 0
+
+# Build visual grid
+uv run python scripts/build_grid.py \
+  --sample_dir outputs/samples_uncond_epoch70 \
+  --out outputs/grid_epoch70.png \
+  --label "Epoch 70"
 
 # Score
-uv run python score.py --sample_dir outputs/samples_v2
+uv run python score.py \
+  --sample_dir outputs/samples_uncond_epoch70 \
+  --reference_max 2000 \
+  --json_out outputs/score_epoch70.json
 
 # Tests
 uv run pytest tests/ -v
 ```
+
+## Key Results
+
+| Epoch | Loss | Active positions | Visual quality |
+|------:|-----:|:----------------:|----------------|
+| 10 | 0.074 | 255 (no prior) → 37 (with prior) | Abstract scribbles |
+| 20 | 0.067 | ~36 | Closed shapes emerging |
+| 30 | 0.061 | ~36 | Icons: envelopes, boxes, circles |
+| 40 | 0.059 | ~36 | Crisper geometry |
+| 50 | 0.056 | ~36 | Best unconditional |
+| 70 | ~0.054 | ~36 | Slight refinement |
+
+**The position-occupancy prior is essential.** Without it, the model outputs 255/256 active positions (3000-char scribbles). With it: ~36 active positions, ~400 chars, clean icon shapes.
+
+## Automated Scoring
+
+`score.py` reports structure-aware metrics (no Inception/FID):
+
+| Metric | What it catches |
+|--------|----------------|
+| **Position occupancy MAE** | Padding noise drowning real content |
+| **Length Wasserstein** | Wrong sequence length vs real data |
+| **Mean subpaths** | Fragmented/disconnected paths |
+| **Curve ratio** | All-lines vs proper curves |
+| **Ink density** | Dense overlapping scribbles |
+
+```bash
+uv run python score.py --sample_dir outputs/samples_uncond_epoch70
+```
+
+## Project Structure
+
+```
+├── src/svg_flow/
+│   ├── tokenizer.py      # Custom SVG parser + continuous encoder/decoder
+│   ├── model.py          # DiTContinuous + ConditioningEmbedder + EMA
+│   └── data.py           # Dataset loaders (unconditional + conditioned)
+├── train.py              # Flow-matching training loop
+├── sample.py             # Euler ODE sampling with position prior
+├── score.py              # Structure-aware evaluation metrics
+├── scripts/build_grid.py # PNG grid builder from sampled SVGs
+├── tests/                # pytest suite (tokenizer + score metrics)
+└── experiments.md        # Full v1→v5 experiment log
+```
+
+## Datasets
+
+- **Primary unconditional**: [`starvector/svg-icons-simple`](https://huggingface.co/datasets/starvector/svg-icons-simple) — 80k icons, no labels
+- **Primary text-conditioned**: [`starvector/text2svg-stack`](https://huggingface.co/datasets/starvector/text2svg-stack) — 1.24M icons with LLaVA captions
+- **Text encoder**: `sentence-transformers/all-MiniLM-L6-v2` (384-dim, cached locally)
+
+## Limitations & Future Work
+
+- **Unconditional generation saturates** at ~50 epochs. Without text labels, the model learns "what an icon looks like" but not "this is a house."
+- **Text conditioning** is implemented but needs more training (text2svg-stack, 1.24M samples).
+- **Mode separation** remains soft — outputs are diverse but not class-distinct without conditioning.
 
 ## License
 

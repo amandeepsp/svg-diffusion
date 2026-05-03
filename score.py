@@ -1,37 +1,36 @@
-"""Automated scoring for generated SVG samples.
+"""Structure-aware scoring for generated SVG samples.
 
-Two tiers of metrics:
+Compares a directory of generated SVGs against a cached reference dataset
+of real icons.  Metrics are chosen to catch the failure modes we have
+actually seen (padding noise, open paths, all-line icons, dense scribbles).
 
-(1) Validity   — cheap sanity (parse rate, has-curve, has-close, length).
-(2) Quality    — distribution match vs. real data + sample diversity.
-                 These are what actually catch the "averages all 80k modes
-                 into abstract shapes" failure described in the README.
-
-Run:
-    uv run python score.py --sample_dir outputs/samples_v2 \
-                           --reference_max 2000
+Usage:
+    uv run python score.py --sample_dir outputs/samples_uncond_epoch70 \
+                           --reference_max 2000 \
+                           --json_out outputs/score_epoch70.json
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
-from svgpathtools import parse_path
+import torch
+from PIL import Image
+from torch import Tensor
+
+from svg_flow.tokenizer import NUM_COMMANDS, path_to_continuous_with_viewbox
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-
-CMD_NAMES = ["M", "L", "C", "Z"]
-
-
-# --------------------------------------------------------------------------- #
-# Path/cmd extraction
-# --------------------------------------------------------------------------- #
+# ── helpers ────────────────────────────────────────────────────────────────
 
 
 def _extract_path_d(svg_text: str) -> str | None:
@@ -41,9 +40,9 @@ def _extract_path_d(svg_text: str) -> str | None:
     return " ".join(paths)
 
 
-def _cmd_histogram(d: str) -> dict[str, int]:
-    """Count occurrences of each absolute path command (uppercase)."""
-    counts = {c: 0 for c in CMD_NAMES}
+def _count_cmds(d: str) -> dict[str, int]:
+    """Count absolute commands in a path string."""
+    counts = {"M": 0, "L": 0, "C": 0, "Z": 0}
     for ch in d:
         cu = ch.upper()
         if cu in counts:
@@ -51,215 +50,297 @@ def _cmd_histogram(d: str) -> dict[str, int]:
     return counts
 
 
-def _path_length_chars(d: str) -> int:
-    return len(d)
+def _normalize_vec(v: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    s = v.sum()
+    if s < eps:
+        return v + eps
+    return v / s
 
 
-def _num_segments(d: str) -> int:
-    try:
-        return len(parse_path(d))
-    except Exception:
-        return 0
+def _kl_div(p: torch.Tensor, q: torch.Tensor, eps: float = 1e-8) -> float:
+    """KL(p || q) in nats."""
+    return float((p * ((p + eps).log() - (q + eps).log())).sum())
 
 
-# --------------------------------------------------------------------------- #
-# Distribution-match metrics
-# --------------------------------------------------------------------------- #
-
-
-def _normalize(hist: dict[str, int]) -> dict[str, float]:
-    total = sum(hist.values())
-    if total == 0:
-        return {k: 0.0 for k in hist}
-    return {k: v / total for k, v in hist.items()}
-
-
-def _kl(p: dict[str, float], q: dict[str, float], eps: float = 1e-8) -> float:
-    """KL(p || q) over a shared discrete support."""
-    keys = set(p) | set(q)
-    out = 0.0
-    for k in keys:
-        pk = p.get(k, 0.0) + eps
-        qk = q.get(k, 0.0) + eps
-        out += pk * math.log(pk / qk)
-    return out
-
-
-def _jensen_shannon(p: dict[str, float], q: dict[str, float]) -> float:
-    keys = set(p) | set(q)
-    m = {k: 0.5 * (p.get(k, 0.0) + q.get(k, 0.0)) for k in keys}
-    return 0.5 * (_kl(p, m) + _kl(q, m))
-
-
-def _wasserstein1(xs: list[float], ys: list[float]) -> float:
-    """Wasserstein-1 between two empirical 1D distributions (sorted-CDF form)."""
+def _wasserstein_1d(xs: list[float], ys: list[float]) -> float:
+    """Wasserstein-1 between two empirical 1-D distributions."""
     if not xs or not ys:
         return float("inf")
-    xs_s = sorted(xs)
-    ys_s = sorted(ys)
+    xs_s, ys_s = sorted(xs), sorted(ys)
     n, m = len(xs_s), len(ys_s)
-    # Resample both to the same grid (1000 points) and compare quantiles.
     grid = 1000
     qx = [xs_s[int(i * (n - 1) / (grid - 1))] for i in range(grid)]
     qy = [ys_s[int(i * (m - 1) / (grid - 1))] for i in range(grid)]
     return sum(abs(a - b) for a, b in zip(qx, qy)) / grid
 
 
-def _aggregate_cmd_hist(ds: list[str]) -> dict[str, float]:
-    agg = {c: 0 for c in CMD_NAMES}
-    for d in ds:
-        for k, v in _cmd_histogram(d).items():
-            agg[k] += v
-    return _normalize(agg)
+# ── metric helpers (pure, testable) ────────────────────────────────────────
 
 
-# --------------------------------------------------------------------------- #
-# Reference-data loader (cached HF download)
-# --------------------------------------------------------------------------- #
+def occupancy_vector(masks: list[Tensor]) -> torch.Tensor:
+    """Mean occupancy rate per position from a list of bool masks.
+
+    Args:
+        masks: list of [seq_len] bool tensors.
+
+    Returns:
+        [seq_len] float tensor with values in [0, 1].
+    """
+    if not masks:
+        return torch.zeros(1)
+    stacked = torch.stack([m.float() for m in masks])  # [N, L]
+    return stacked.mean(dim=0)
 
 
-def load_reference_paths(max_n: int = 2000) -> list[str]:
-    from datasets import load_dataset
+def position_occupancy_mae(sample_occ: torch.Tensor, ref_occ: torch.Tensor) -> float:
+    """Mean absolute error between two raw position-occupancy curves.
 
-    ds = load_dataset("starvector/svg-icons-simple", split="train")
-    out: list[str] = []
-    for i, ex in enumerate(ds):
-        if i >= max_n:
-            break
-        d = _extract_path_d(ex["Svg"])
-        if d is not None:
-            out.append(d)
-    return out
+    Values are in [0, 1] per position.  Lower = better match.
+    """
+    return float((sample_occ - ref_occ).abs().mean())
 
 
-# --------------------------------------------------------------------------- #
-# Top-level scorer
-# --------------------------------------------------------------------------- #
+def length_distribution_wasserstein(
+    sample_lengths: list[int], ref_lengths: list[int]
+) -> float:
+    """Wasserstein-1 between two empirical length distributions."""
+    return _wasserstein_1d([float(x) for x in sample_lengths], [float(x) for x in ref_lengths])
 
 
-def score_samples(sample_dir: str, reference_max: int = 2000) -> dict:
+def subpath_count(d: str) -> int:
+    """Number of subpaths = number of M commands."""
+    return d.upper().count("M")
+
+
+def curve_ratio(d: str) -> float | None:
+    """C commands / total active commands.  Returns None for empty paths."""
+    counts = _count_cmds(d)
+    total = sum(counts.values())
+    if total == 0:
+        return None
+    return counts["C"] / total
+
+
+def ink_density_from_png(png_path: Path, threshold: int = 250) -> float:
+    """Non-white pixels / bounding-box area.  0 = blank, ~1 = completely filled."""
+    img = Image.open(png_path).convert("L")
+    arr = torch.tensor(list(img.get_flattened_data()), dtype=torch.uint8).view(
+        img.height, img.width
+    )
+    mask = arr < threshold
+    if not mask.any():
+        return 0.0
+    ys, xs = torch.where(mask)
+    bbox_area = int((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1))
+    if bbox_area == 0:
+        return 0.0
+    return float(mask.sum().item()) / bbox_area
+
+
+# ── reference loader ───────────────────────────────────────────────────────
+
+
+def load_reference_masks(cache_path: str, max_n: int = 2000) -> list[Tensor]:
+    """Load bool masks from the cached training tensor file."""
+    path = Path(cache_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Reference cache not found: {cache_path}")
+    data = torch.load(path, map_location="cpu", weights_only=False)
+    masks = data.get("masks", [])
+    if not masks:
+        raise ValueError("No 'masks' key in reference cache")
+    return masks[:max_n]
+
+
+# ── main scorer ────────────────────────────────────────────────────────────
+
+
+def score_samples(
+    sample_dir: str,
+    reference_cache: str = "data/cache/icons_uncond_n80000_L256.pt",
+    reference_max: int = 2000,
+    render_size: int = 128,
+    no_raster: bool = False,
+) -> dict:
     sample_path = Path(sample_dir)
     svg_files = sorted(sample_path.glob("*.svg"))
     if not svg_files:
         logger.warning(f"No SVG files found in {sample_dir}")
         return {}
 
-    sample_ds: list[str] = []
-    valid_parse = 0
-    has_close = 0
-    has_curve = 0
-    sample_lengths: list[float] = []
-    sample_segs: list[float] = []
+    logger.info(f"Scoring {len(svg_files)} samples against {reference_max} references...")
+
+    ref_masks = load_reference_masks(reference_cache, reference_max)
+    ref_occ = occupancy_vector(ref_masks)
+
+    sample_masks: list[Tensor] = []
+    sample_lengths: list[int] = []
+    subpath_counts: list[int] = []
+    curve_ratios: list[float] = []
+    ink_densities: list[float] = []
+
+    path_extracted = 0
+    tokenizer_parsed = 0
+    blank_renders = 0
+    failed_ink = 0
 
     for svg_file in svg_files:
-        d = _extract_path_d(svg_file.read_text())
+        svg_text = svg_file.read_text()
+        d = _extract_path_d(svg_text)
         if d is None:
             continue
-        try:
-            parse_path(d)
-        except Exception:
+        path_extracted += 1
+
+        # Tokenizer parse
+        seq = path_to_continuous_with_viewbox(svg_text)
+        if seq is None:
             continue
-        valid_parse += 1
-        sample_ds.append(d)
-        sample_lengths.append(_path_length_chars(d))
-        sample_segs.append(_num_segments(d))
-        if "Z" in d.upper():
-            has_close += 1
-        if "C" in d.upper():
-            has_curve += 1
+        tokenizer_parsed += 1
+
+        mask = seq[:, :NUM_COMMANDS].abs().max(dim=-1).values > 1e-4
+        sample_masks.append(mask)
+        length = int(mask.sum().item())
+        sample_lengths.append(length)
+
+        # Subpath count
+        subpath_counts.append(subpath_count(d))
+
+        # Curve ratio
+        cr = curve_ratio(d)
+        if cr is not None:
+            curve_ratios.append(cr)
+
+        # Ink density
+        if not no_raster:
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                    tmp_path = Path(tmp.name)
+                subprocess.run(
+                    ["rsvg-convert", "-w", str(render_size), "-h", str(render_size), str(svg_file)],
+                    stdout=open(tmp_path, "wb"),
+                    check=True,
+                )
+                density = ink_density_from_png(tmp_path)
+                ink_densities.append(density)
+                if density < 0.001:
+                    blank_renders += 1
+                tmp_path.unlink(missing_ok=True)
+            except Exception as e:
+                logger.debug(f"Ink density failed for {svg_file.name}: {e}")
+                failed_ink += 1
 
     total = len(svg_files)
-    sample_cmd_hist = _aggregate_cmd_hist(sample_ds)
+    n_parsed = len(sample_masks)
 
-    # Diversity: spread of per-sample command histograms (JS distance to mean).
-    if len(sample_ds) > 1:
-        per_sample_hists = [_normalize(_cmd_histogram(d)) for d in sample_ds]
-        mean_hist = {
-            k: sum(h.get(k, 0.0) for h in per_sample_hists) / len(per_sample_hists)
-            for k in CMD_NAMES
-        }
-        diversity = sum(_jensen_shannon(h, mean_hist) for h in per_sample_hists) / len(
-            per_sample_hists
-        )
-    else:
-        diversity = 0.0
+    if n_parsed == 0:
+        logger.error("No samples could be parsed by the tokenizer")
+        return {"total": total}
 
-    # Reference comparison.
-    logger.info(f"Loading {reference_max} reference paths for distribution comparison...")
-    ref_ds = load_reference_paths(reference_max)
-    ref_cmd_hist = _aggregate_cmd_hist(ref_ds)
-    ref_lengths = [_path_length_chars(d) for d in ref_ds]
-    ref_segs = [float(_num_segments(d)) for d in ref_ds]
+    sample_occ = occupancy_vector(sample_masks)
+    occ_mae = position_occupancy_mae(sample_occ, ref_occ)
 
-    cmd_kl = _kl(sample_cmd_hist, ref_cmd_hist)
-    cmd_js = _jensen_shannon(sample_cmd_hist, ref_cmd_hist)
-    length_w1 = _wasserstein1(sample_lengths, [float(x) for x in ref_lengths])
-    seg_w1 = _wasserstein1(sample_segs, ref_segs)
+    ref_lengths = [int(m.sum().item()) for m in ref_masks]
+    len_w1 = length_distribution_wasserstein(sample_lengths, ref_lengths)
 
-    return {
+    result = {
         "total": total,
-        # Validity
-        "valid_rate": valid_parse / total,
-        "closed_rate": has_close / total,
-        "curve_rate": has_curve / total,
-        "avg_path_length": sum(sample_lengths) / max(1, len(sample_lengths)),
-        # Distribution match
-        "sample_cmd_hist": sample_cmd_hist,
-        "ref_cmd_hist": ref_cmd_hist,
-        "cmd_kl_sample_to_ref": cmd_kl,
-        "cmd_js_sample_to_ref": cmd_js,
-        "length_wasserstein": length_w1,
-        "n_segments_wasserstein": seg_w1,
-        # Diversity
-        "cmd_diversity_js_to_mean": diversity,
+        # Sanity
+        "path_extract_rate": path_extracted / total,
+        "tokenizer_parse_rate": tokenizer_parsed / total,
+        "blank_render_rate": blank_renders / max(1, len(ink_densities)),
+        # Length
+        "mean_active_positions": sum(sample_lengths) / n_parsed,
+        "median_active_positions": sorted(sample_lengths)[len(sample_lengths) // 2],
+        "p90_active_positions": sorted(sample_lengths)[int(0.9 * len(sample_lengths))],
+        "length_wasserstein": len_w1,
+        # Position occupancy
+        "position_occupancy_mae": occ_mae,
+        # Subpaths
+        "mean_subpaths": sum(subpath_counts) / n_parsed,
+        "subpath_min": min(subpath_counts),
+        "subpath_max": max(subpath_counts),
+        # Curves
+        "mean_curve_ratio": sum(curve_ratios) / max(1, len(curve_ratios)),
+        "curve_ratio_std": _std(curve_ratios),
+        # Ink
+        "mean_ink_density": sum(ink_densities) / max(1, len(ink_densities)),
+        "ink_density_std": _std(ink_densities),
+        "failed_ink_count": failed_ink,
     }
+    return result
+
+
+def _std(vals: list[float]) -> float:
+    if len(vals) < 2:
+        return 0.0
+    mean = sum(vals) / len(vals)
+    return math.sqrt(sum((v - mean) ** 2 for v in vals) / (len(vals) - 1))
+
+
+def _fmt_report(r: dict, sample_dir: str) -> str:
+    bar = "=" * 60
+    lines = [
+        "",
+        bar,
+        f"SVG Sample Scoring: {sample_dir}",
+        bar,
+        f"Total samples:            {r['total']}",
+        f"Path extract rate:        {r['path_extract_rate']:.1%}",
+        f"Tokenizer parse rate:     {r['tokenizer_parse_rate']:.1%}",
+        f"Blank render rate:        {r['blank_render_rate']:.1%}",
+        "",
+        "-- Active positions --",
+        f"  Mean:   {r['mean_active_positions']:.1f}",
+        f"  Median: {r['median_active_positions']:.0f}",
+        f"  P90:    {r['p90_active_positions']:.0f}",
+        f"  Length Wasserstein:     {r['length_wasserstein']:.1f}",
+        "",
+        "-- Position occupancy MAE --",
+        f"  MAE(sample, real): {r['position_occupancy_mae']:.4f}  (lower = better match)",
+        "",
+        "-- Subpaths (M commands) --",
+        f"  Mean: {r['mean_subpaths']:.2f}  range [{r['subpath_min']}, {r['subpath_max']}]",
+        "",
+        "-- Curve ratio (C / total cmds) --",
+        f"  Mean: {r['mean_curve_ratio']:.3f}  std: {r['curve_ratio_std']:.3f}",
+        "",
+        "-- Ink density --",
+        f"  Mean: {r['mean_ink_density']:.4f}  std: {r['ink_density_std']:.4f}",
+        f"  Failed renders: {r['failed_ink_count']}",
+        bar,
+    ]
+    return "\n".join(lines)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--sample_dir", type=str, default="outputs/samples_v2")
+    parser = argparse.ArgumentParser(description="Score generated SVG samples")
+    parser.add_argument("--sample_dir", type=str, required=True)
+    parser.add_argument("--reference_max", type=int, default=2000)
     parser.add_argument(
-        "--reference_max",
-        type=int,
-        default=2000,
-        help="Number of real icons to use for distribution comparison.",
+        "--reference_cache",
+        type=str,
+        default="data/cache/icons_uncond_n80000_L256.pt",
     )
+    parser.add_argument("--render_size", type=int, default=128)
+    parser.add_argument("--json_out", type=str, default=None)
+    parser.add_argument("--no_raster", action="store_true", help="Skip ink density")
     args = parser.parse_args()
 
-    r = score_samples(args.sample_dir, args.reference_max)
-    if not r:
+    result = score_samples(
+        sample_dir=args.sample_dir,
+        reference_cache=args.reference_cache,
+        reference_max=args.reference_max,
+        render_size=args.render_size,
+        no_raster=args.no_raster,
+    )
+    if not result:
         return
 
-    bar = "=" * 60
-    report = "\n".join(
-        [
-            "",
-            bar,
-            f"SVG Sample Scoring: {args.sample_dir}",
-            bar,
-            f"Total samples:          {r['total']}",
-            f"Valid SVG parse:        {r['valid_rate']:.1%}",
-            f"Closed paths (Z):       {r['closed_rate']:.1%}",
-            f"Contains curves (C):    {r['curve_rate']:.1%}",
-            f"Avg path length:        {r['avg_path_length']:.0f} chars",
-            "",
-            "-- Command distribution --",
-            f"  sample : {r['sample_cmd_hist']}",
-            f"  real   : {r['ref_cmd_hist']}",
-            f"  KL(sample||real) : {r['cmd_kl_sample_to_ref']:.4f}",
-            f"  JS                : {r['cmd_js_sample_to_ref']:.4f}    (lower = better match)",
-            "",
-            "-- Length / structure match --",
-            f"  Wasserstein on path-length    : {r['length_wasserstein']:.2f}",
-            f"  Wasserstein on segment-count  : {r['n_segments_wasserstein']:.2f}",
-            "",
-            "-- Diversity --",
-            f"  Mean JS(per-sample cmd-hist, batch mean) : "
-            f"{r['cmd_diversity_js_to_mean']:.4f}    (higher = more diverse)",
-            bar,
-        ]
-    )
-    logger.info(report)
+    logger.info(_fmt_report(result, args.sample_dir))
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(result, indent=2))
+        logger.info(f"Saved JSON to {args.json_out}")
 
 
 if __name__ == "__main__":

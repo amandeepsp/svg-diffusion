@@ -1,7 +1,7 @@
 """Continuous DiT for SVG path diffusion.
 
 Input: [B, L, 6] = [cmd_onehot(4), x_norm, y_norm] in [-1, 1]
-Output: [B, L, 6] predicted noise (same space)
+Output: [B, L, 6] predicted velocity (same space)
 
 - Learned absolute positional embeddings (no causal masking).
 - AdaLN-Zero conditioning on diffusion timestep.
@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from svg_diffusion.tokenizer import MAX_SEQ_LEN, TOKEN_DIM
+from svg_flow.tokenizer import MAX_SEQ_LEN, TOKEN_DIM
 
 
 def get_timestep_embedding(timesteps: Tensor, embedding_dim: int) -> Tensor:
@@ -55,8 +55,6 @@ class SelfAttention(nn.Module):
 
         attn_mask = None
         if key_padding_mask is not None:
-            # SDPA boolean mask: True = participate in attention.
-            # Broadcast key mask to [B, 1, 1, L] (queries can all attend).
             attn_mask = key_padding_mask[:, None, None, :].expand(B, self.n_heads, L, L)
 
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
@@ -138,7 +136,7 @@ class DiTContinuous(nn.Module):
             t: [B] timestep indices.
             key_padding_mask: [B, L] bool, True = valid token.
         Returns:
-            [B, L, 6] predicted noise.
+            [B, L, 6] predicted velocity.
         """
         _, L, _ = x.shape
         c = self.t_embedder(get_timestep_embedding(t, self.dim))
@@ -154,11 +152,7 @@ class DiTContinuous(nn.Module):
 
 
 class EMA:
-    """Exponential moving average of model weights for sampling.
-
-    Standard diffusion practice — sampling from EMA weights gives noticeably
-    cleaner results than from the live model.
-    """
+    """Exponential moving average of model weights for sampling."""
 
     def __init__(self, model: nn.Module, decay: float = 0.999) -> None:
         self.decay = decay

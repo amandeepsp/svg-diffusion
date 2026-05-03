@@ -6,7 +6,7 @@ import re
 
 import torch
 
-from svg_diffusion.tokenizer import (
+from svg_flow.tokenizer import (
     MAX_SEQ_LEN,
     NUM_COMMANDS,
     TOKEN_DIM,
@@ -85,10 +85,13 @@ def test_subpath_emits_extra_M() -> None:
     assert out.count("M") == 2
 
 
-def test_arc_is_rejected_not_distorted() -> None:
-    """Arcs aren't representable; tokenizer should refuse rather than
-    silently turn them into garbage."""
-    assert path_to_continuous("M 0,0 A 12,12 0 0 1 24,24") is None
+def test_arc_is_converted_to_cubic() -> None:
+    """Arcs are approximated as cubic Bezier segments by the tokenizer."""
+    seq = path_to_continuous("M 0,0 A 12,12 0 0 1 24,24")
+    assert seq is not None
+    # Should contain C commands after the initial M
+    cmd_indices = seq[:, :NUM_COMMANDS].argmax(dim=-1).tolist()
+    assert 2 in cmd_indices  # C command index
 
 
 def test_quadratic_converted_to_cubic() -> None:
