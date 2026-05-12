@@ -10,11 +10,12 @@ Sampling:
 
 from __future__ import annotations
 
-import argparse
 import logging
 import re
 import subprocess
 from pathlib import Path
+
+import tyro
 
 import torch
 from tqdm import tqdm
@@ -57,19 +58,28 @@ def sample(
     if isinstance(state, dict) and "model" in state:
         weights = state["ema"] if use_ema and "ema" in state else state["model"]
         loaded_kind = "EMA" if use_ema and "ema" in state else "live"
+        meta = state.get("meta", {}) or {}
     else:
         weights = state
         loaded_kind = "live (legacy)"
+        meta = {}
+
+    # Strip torch.compile prefix if present.
+    weights = {k.removeprefix("_orig_mod."): v for k, v in weights.items()}
 
     model = DiTContinuous(
-        seq_len=MAX_SEQ_LEN,
-        dim=256,
-        n_layers=8,
-        n_heads=8,
+        seq_len=meta.get("seq_len", MAX_SEQ_LEN),
+        dim=meta.get("dim", 256),
+        n_layers=meta.get("n_layers", 8),
+        n_heads=meta.get("n_heads", 8),
+        mlp_ratio=meta.get("mlp_ratio", 4.0),
     ).to(device)
     model.load_state_dict(weights, strict=False)
     model.eval()
-    logger.info(f"Loaded {loaded_kind} weights from {checkpoint}")
+    logger.info(
+        f"Loaded {loaded_kind} weights from {checkpoint} "
+        f"(dim={meta.get('dim', 256)}, layers={meta.get('n_layers', 8)})"
+    )
 
     # Start from pure noise at t=1.
     x = torch.randn(n, MAX_SEQ_LEN, TOKEN_DIM, device=device)
@@ -142,43 +152,4 @@ def sample(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--n", type=int, default=16)
-    parser.add_argument("--sample_steps", type=int, default=50)
-    parser.add_argument(
-        "--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"]
-    )
-    parser.add_argument("--out_dir", type=str, default="outputs/samples_uncond")
-    parser.add_argument("--no_ema", action="store_true")
-    parser.add_argument("--cmd_threshold", type=float, default=0.4)
-    parser.add_argument(
-        "--cmd_temperature",
-        type=float,
-        default=1.0,
-        help="Soften (<1) or sharpen (>1) command onehots",
-    )
-    parser.add_argument(
-        "--use_position_prior",
-        action="store_true",
-        help="Multiply command probs by training-derived position-occupancy prior",
-    )
-    parser.add_argument(
-        "--open_first",
-        type=int,
-        default=4,
-        help="How many samples to auto-open in viewer (0 = none)",
-    )
-    args = parser.parse_args()
-    sample(
-        checkpoint=args.checkpoint,
-        n=args.n,
-        sample_steps=args.sample_steps,
-        device=args.device,
-        out_dir=args.out_dir,
-        use_ema=not args.no_ema,
-        cmd_threshold=args.cmd_threshold,
-        cmd_temperature=args.cmd_temperature,
-        use_position_prior=args.use_position_prior,
-        open_first=args.open_first,
-    )
+    tyro.cli(sample)

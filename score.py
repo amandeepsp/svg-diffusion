@@ -12,7 +12,6 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import math
@@ -20,6 +19,8 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+
+import tyro
 
 import torch
 from PIL import Image
@@ -312,36 +313,30 @@ def _fmt_report(r: dict, sample_dir: str) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Score generated SVG samples")
-    parser.add_argument("--sample_dir", type=str, required=True)
-    parser.add_argument("--reference_max", type=int, default=2000)
-    parser.add_argument(
-        "--reference_cache",
-        type=str,
-        default="data/cache/icons_uncond_n80000_L256.pt",
-    )
-    parser.add_argument("--render_size", type=int, default=128)
-    parser.add_argument("--json_out", type=str, default=None)
-    parser.add_argument("--no_raster", action="store_true", help="Skip ink density")
-    args = parser.parse_args()
-
+def main(
+    sample_dir: str,
+    reference_cache: str = "data/cache/icons_uncond_n80000_L256.pt",
+    reference_max: int = 2000,
+    render_size: int = 128,
+    json_out: str | None = None,
+    no_raster: bool = False,
+) -> None:
     result = score_samples(
-        sample_dir=args.sample_dir,
-        reference_cache=args.reference_cache,
-        reference_max=args.reference_max,
-        render_size=args.render_size,
-        no_raster=args.no_raster,
+        sample_dir=sample_dir,
+        reference_cache=reference_cache,
+        reference_max=reference_max,
+        render_size=render_size,
+        no_raster=no_raster,
     )
     if not result:
         return
 
-    logger.info(_fmt_report(result, args.sample_dir))
+    logger.info(_fmt_report(result, sample_dir))
 
-    if args.json_out:
-        Path(args.json_out).write_text(json.dumps(result, indent=2))
-        logger.info(f"Saved JSON to {args.json_out}")
+    if json_out:
+        Path(json_out).write_text(json.dumps(result, indent=2))
+        logger.info(f"Saved JSON to {json_out}")
 
 
 if __name__ == "__main__":
-    main()
+    tyro.cli(main)

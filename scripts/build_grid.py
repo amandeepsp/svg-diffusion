@@ -11,11 +11,12 @@ Requires rsvg-convert (brew install librsvg).
 
 from __future__ import annotations
 
-import argparse
 import logging
 import math
 import subprocess
 from pathlib import Path
+
+import tyro
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -72,23 +73,21 @@ def build_grid(
     logger.info(f"Saved grid ({cols}x{rows}) to {out_path}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--sample_dir", type=str, required=True)
-    parser.add_argument("--out", type=str, required=True)
-    parser.add_argument("--cols", type=int, default=8)
-    parser.add_argument("--cell", type=int, default=128)
-    parser.add_argument("--label", type=str, default=None)
-    args = parser.parse_args()
-
+def main(
+    sample_dir: str,
+    out: str,
+    cols: int = 8,
+    cell: int = 128,
+    label: str | None = None,
+) -> None:
     build_grid(
-        sample_dir=args.sample_dir,
-        out_path=args.out,
-        cols=args.cols,
-        cell_size=args.cell,
-        label=args.label,
+        sample_dir=sample_dir,
+        out_path=out,
+        cols=cols,
+        cell_size=cell,
+        label=label,
     )
 
 
 if __name__ == "__main__":
-    main()
+    tyro.cli(main)

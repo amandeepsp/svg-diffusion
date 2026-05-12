@@ -10,19 +10,19 @@ Dataset: starvector/svg-icons-simple (80k icons, no labels).
 
 from __future__ import annotations
 
-import argparse
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
 
-import pyarrow.parquet as pq
 import torch
+import tyro
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from svg_flow.data import _extract_path
-from svg_flow.model import DiTContinuous, EMA
+from svg_flow.model import EMA, DiTContinuous
 from svg_flow.tokenizer import MAX_SEQ_LEN, NUM_COMMANDS
 from svg_flow.utils import pick_device
 
@@ -32,23 +32,25 @@ logger = logging.getLogger(__name__)
 
 # ── Dataset ───────────────────────────────────────────────────────────────
 
+
 class IconsDataset(Dataset):
-    """Loads SVGs from parquet — no captions, no text encoding.
+    """Loads SVGs from HuggingFace Datasets — no captions, no text encoding.
 
     Tokenized tensors are cached to disk; subsequent runs load in seconds.
     """
 
     def __init__(
         self,
-        parquet_dir: str,
-        max_samples: int = 80_000,
+        max_samples: int | None = None,
         cache_dir: str = "data/cache",
+        hf_repo: str = "starvector/svg-icons-simple",
     ) -> None:
-        from svg_flow.tokenizer import path_to_continuous, _extract_viewbox
+        from svg_flow.tokenizer import _extract_viewbox, path_to_continuous
 
         cache_path = Path(cache_dir)
         cache_path.mkdir(parents=True, exist_ok=True)
-        cache_file = cache_path / f"icons_uncond_n{max_samples}_L{MAX_SEQ_LEN}.pt"
+        label = f"icons_uncond_n{max_samples or 'all'}_L{MAX_SEQ_LEN}"
+        cache_file = cache_path / f"{label}.pt"
 
         if cache_file.exists():
             logger.info(f"Loading cached tokens from {cache_file}")
@@ -58,34 +60,29 @@ class IconsDataset(Dataset):
             logger.info(f"IconsDataset (cached): {len(self.seqs)} samples")
             return
 
-        parquet_path = Path(parquet_dir)
-        parquet_files = sorted(parquet_path.glob("train*.parquet")) or \
-                        sorted(parquet_path.glob("*.parquet"))
-        if not parquet_files:
-            raise FileNotFoundError(f"No parquet files found in {parquet_dir}")
+        from datasets import load_dataset
+
+        logger.info(f"Loading dataset {hf_repo}...")
+        ds = load_dataset(hf_repo, split="train")
+        n = len(ds) if max_samples is None else min(len(ds), max_samples)
+        svgs = ds["Svg"][:n]
 
         self.seqs: list[torch.Tensor] = []
         self.masks: list[torch.Tensor] = []
         skipped = 0
-        for pf in parquet_files:
-            if len(self.seqs) >= max_samples:
-                break
-            tbl = pq.read_table(str(pf.resolve()))
-            n = min(len(tbl), max_samples - len(self.seqs))
-            svgs = tbl["Svg"].to_pylist()[:n]
-            for svg in tqdm(svgs, desc=f"Tokenizing {pf.name}", unit="svg"):
-                d = _extract_path(svg)
-                if d is None:
-                    skipped += 1
-                    continue
-                vbx, vby, vbw, vbh = _extract_viewbox(svg)
-                cont = path_to_continuous(d, vbx, vby, vbw, vbh)
-                if cont is None:
-                    skipped += 1
-                    continue
-                mask = cont[:, :NUM_COMMANDS].abs().max(dim=-1).values > 1e-6
-                self.seqs.append(cont)
-                self.masks.append(mask)
+        for svg in tqdm(svgs, desc="Tokenizing SVGs", unit="svg"):
+            d = _extract_path(svg)
+            if d is None:
+                skipped += 1
+                continue
+            vbx, vby, vbw, vbh = _extract_viewbox(svg)
+            cont = path_to_continuous(d, vbx, vby, vbw, vbh)
+            if cont is None:
+                skipped += 1
+                continue
+            mask = cont[:, :NUM_COMMANDS].abs().max(dim=-1).values > 1e-6
+            self.seqs.append(cont)
+            self.masks.append(mask)
 
         logger.info(f"IconsDataset: kept {len(self.seqs)}, skipped {skipped}")
         torch.save({"seqs": self.seqs, "masks": self.masks}, cache_file)
@@ -100,35 +97,53 @@ class IconsDataset(Dataset):
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 
-DEFAULT_PARQUET_DIR = str(
-    Path.home()
-    / ".cache/huggingface/hub/datasets--starvector--svg-icons-simple"
-    "/snapshots/e1918a27ba6649e856e5db0710d8a6c7046762c1/data"
-)
+
+def lr_schedule(step: int, warmup_steps: int, total_steps: int, min_lr_ratio: float = 0.1) -> float:
+    """Linear warmup → cosine decay to ``min_lr_ratio`` of base LR."""
+    if step < warmup_steps:
+        return (step + 1) / max(1, warmup_steps)
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
 
-def warmup_lr(step: int, warmup_steps: int) -> float:
-    if warmup_steps <= 0:
-        return 1.0
-    return min(1.0, (step + 1) / warmup_steps)
+def sample_logit_normal_t(
+    batch_size: int, device: torch.device, m: float = 0.0, s: float = 1.0
+) -> torch.Tensor:
+    """Logit-normal timestep sampling (SD3-style).
+
+    Concentrates mass around t=sigmoid(m), default m=0 → median t=0.5.
+    Heavier tails than uniform but ~zero mass at the boundaries where
+    flow-matching targets degenerate.
+    """
+    return torch.sigmoid(torch.randn(batch_size, device=device) * s + m)
 
 
 # ── Training loop ─────────────────────────────────────────────────────────
 
+
 def train(
     epochs: int = 30,
-    batch_size: int = 64,
+    batch_size: int = 128,
     grad_accum_steps: int = 2,
     lr: float = 1e-3,
     warmup_steps: int = 500,
-    max_samples: int = 80_000,
-    mixed_precision: bool = False,
+    max_samples: int | None = None,
+    mixed_precision: bool = True,
     device: str = "auto",
     save_dir: str = "outputs/checkpoints_uncond",
     num_workers: int = 2,
-    ema_decay: float = 0.999,
+    ema_decay: float = 0.9999,
     resume: str = "",
-    parquet_dir: str = DEFAULT_PARQUET_DIR,
+    dim: int = 384,
+    n_layers: int = 12,
+    n_heads: int = 8,
+    mlp_ratio: float = 4.0,
+    compile_model: bool = False,
+    logit_normal_t: bool = True,
+    logit_normal_mean: float = 0.0,
+    logit_normal_std: float = 1.0,
 ) -> None:
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
@@ -140,8 +155,12 @@ def train(
         f"effective: {batch_size * grad_accum_steps}"
     )
 
-    logger.info(f"Loading icons (unconditional) from {parquet_dir}...")
-    dataset = IconsDataset(parquet_dir=parquet_dir, max_samples=max_samples)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+
+    logger.info("Loading icons (unconditional)...")
+    dataset = IconsDataset(max_samples=max_samples)
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -149,28 +168,52 @@ def train(
         num_workers=num_workers,
         pin_memory=(device.type == "cuda"),
         persistent_workers=(num_workers > 0),
+        drop_last=True,
     )
     logger.info(f"Dataset size: {len(dataset)}")
 
     model = DiTContinuous(
         seq_len=MAX_SEQ_LEN,
-        dim=256,
-        n_layers=8,
-        n_heads=8,
+        dim=dim,
+        n_layers=n_layers,
+        n_heads=n_heads,
+        mlp_ratio=mlp_ratio,
     ).to(device)
-    logger.info(f"Model parameters: {model.count_parameters() / 1e6:.2f}M")
+    logger.info(
+        f"Model: dim={dim}, layers={n_layers}, heads={n_heads}, "
+        f"params={model.count_parameters() / 1e6:.2f}M"
+    )
 
     use_amp = mixed_precision and device.type in ("cuda", "mps")
     amp_dtype = torch.bfloat16
     if use_amp:
         logger.info(f"Using {amp_dtype} autocast on {device.type}")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=0.01, fused=(device.type == "cuda")
+    )
     ema = EMA(model, decay=ema_decay)
+
+    train_model: torch.nn.Module = model
+    if compile_model and device.type == "cuda":
+        logger.info("Compiling model with torch.compile...")
+        train_model = torch.compile(model, mode="reduce-overhead", dynamic=False)  # type: ignore[assignment]
+
+    optim_steps_per_epoch = max(1, len(loader) // grad_accum_steps)
+    total_optim_steps = optim_steps_per_epoch * epochs
+    logger.info(f"Total optimizer steps: {total_optim_steps} ({optim_steps_per_epoch}/epoch)")
 
     start_epoch = 0
     global_step = 0
-    meta: dict[str, Any] = {"text_dim": 0, "uncond": True}
+    meta: dict[str, Any] = {
+        "text_dim": 0,
+        "uncond": True,
+        "dim": dim,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "mlp_ratio": mlp_ratio,
+        "seq_len": MAX_SEQ_LEN,
+    }
 
     if resume:
         logger.info(f"Resuming from {resume}...")
@@ -197,8 +240,11 @@ def train(
             valid_mask = valid_mask.to(device, non_blocking=True)
             B = x0.size(0)
 
-            # Flow matching.
-            t = torch.rand(B, device=device)
+            # Flow matching with logit-normal timestep sampling (SD3-style).
+            if logit_normal_t:
+                t = sample_logit_normal_t(B, device, logit_normal_mean, logit_normal_std)
+            else:
+                t = torch.rand(B, device=device)
             noise = torch.randn_like(x0)
             xt = (1 - t.view(B, 1, 1)) * x0 + t.view(B, 1, 1) * noise
             target_v = noise - x0
@@ -209,16 +255,16 @@ def train(
 
             if use_amp:
                 with torch.autocast(device_type=device.type, dtype=amp_dtype):
-                    pred_v = model(xt, t_mapped, key_padding_mask=valid_mask)
+                    pred_v = train_model(xt, t_mapped, key_padding_mask=valid_mask).clone()
             else:
-                pred_v = model(xt, t_mapped, key_padding_mask=valid_mask)
+                pred_v = train_model(xt, t_mapped, key_padding_mask=valid_mask).clone()
 
             loss = ((pred_v - target_v) ** 2).mean()
             (loss / grad_accum_steps).backward()
             accum_loss += loss.item() / grad_accum_steps
 
             if (step + 1) % grad_accum_steps == 0 or (step + 1) == len(loader):
-                lr_scale = warmup_lr(global_step, warmup_steps)
+                lr_scale = lr_schedule(global_step, warmup_steps, total_optim_steps)
                 for pg in optimizer.param_groups:
                     pg["lr"] = lr * lr_scale
 
@@ -272,19 +318,4 @@ def train(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--grad_accum_steps", type=int, default=2)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--warmup_steps", type=int, default=500)
-    parser.add_argument("--max_samples", type=int, default=80_000)
-    parser.add_argument("--mixed_precision", action="store_true")
-    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
-    parser.add_argument("--save_dir", type=str, default="outputs/checkpoints_uncond")
-    parser.add_argument("--num_workers", type=int, default=2)
-    parser.add_argument("--ema_decay", type=float, default=0.999)
-    parser.add_argument("--resume", type=str, default="")
-    parser.add_argument("--parquet_dir", type=str, default=DEFAULT_PARQUET_DIR)
-    args = parser.parse_args()
-    train(**vars(args))
+    tyro.cli(train)
